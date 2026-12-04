@@ -601,7 +601,7 @@ require('lazy').setup({
   { -- Fuzzy Finder (files, lsp, etc)
     'nvim-telescope/telescope.nvim',
     event = 'VimEnter',
-    branch = '0.1.x',
+    branch = 'master',
     dependencies = {
       'nvim-lua/plenary.nvim',
       { -- If encountering errors, see telescope-fzf-native README for installation instructions
@@ -658,8 +658,14 @@ require('lazy').setup({
         -- },
         -- pickers = {}
         defaults = {
-        preview = {
-          treesitter = false,  -- 프리뷰에서 treesitter 끄기
+          preview = {
+            treesitter = false,  -- 프리뷰에서 treesitter 끄기
+          },
+          mappings = {
+            i = {
+              ['<C-b>'] = require('telescope.actions').preview_scrolling_up,
+              ['<C-f>'] = require('telescope.actions').preview_scrolling_down,
+            },
           },
         },
         extensions = {
@@ -795,9 +801,13 @@ require('lazy').setup({
           -- Find references for the word under your cursor.
           --map('gr', require('telescope.builtin').lsp_references, '[G]oto [R]eferences')
 
-          -- i hope it works
-          map('gd', vim.lsp.buf.definition, '[G]oto [D]efinition')
-          map('gr', vim.lsp.buf.references, '[G]oto [R]eferences')
+          -- Use Telescope for LSP navigation (preview + filtering)
+          map('gd', require('telescope.builtin').lsp_definitions, '[G]oto [D]efinition')
+          map('gr', function()
+            require('telescope.builtin').lsp_references {
+              include_declaration = false,
+            }
+          end, '[G]oto [R]eferences')
           -- Jump to the implementation of the word under your cursor.
           --  Useful when your language has ways of declaring types without an actual implementation.
           map('gI', vim.lsp.buf.implementation, '[G]oto [I]mplementation')
@@ -921,17 +931,18 @@ require('lazy').setup({
       local servers = {
 clangd = {
 --    -- 1. 로그에 AST 에러가 너무 많으므로 백그라운드 인덱싱 옵션도 추가하면 좋습니다.
---    cmd = {
---        "clangd",
---        "--background-index",
---        "--clang-tidy",
---        "--header-insertion=iwyu",
---        "--completion-style=detailed",
---        "--function-arg-placeholders",
---        "--fallback-style=llvm",
+    cmd = {
+        "clangd",
+        "--background-index",
+        "-j=2",
+        "--clang-tidy",
+        "--header-insertion=iwyu",
+        "--completion-style=detailed",
+        "--function-arg-placeholders",
+        "--fallback-style=llvm",
 --        -- 👇 [중요] 여기에 님 툴체인 경로를 와일드카드로 적어주세요
---        "--query-driver=/usr/bin/*gcc*,/opt/toolchains/**/*gcc*,/home/ktkim/**/*gcc*"
---    },
+        "--query-driver=/usr/bin/*gcc*,/usr/bin/*g++*,/opt/toolchains/**/*gcc*,/opt/toolchains/**/*g++*,/opt/toolchains/**/*-cc,/home/ktkim/**/*gcc*,/home/ktkim/**/*g++*"
+    },
 --    capabilities = {
 --      offsetEncoding = { "utf-16" },
 --    },
@@ -984,26 +995,22 @@ clangd = {
       })
       require('mason-tool-installer').setup { ensure_installed = ensure_installed }
 
+      -- Register settings before Mason enables servers (mason-lspconfig v2).
+      for server_name, server in pairs(servers) do
+        server.capabilities = vim.tbl_deep_extend('force', {}, capabilities, server.capabilities or {})
+        vim.lsp.config(server_name, server)
+      end
+
       require('mason-lspconfig').setup {
-        ensure_installed = {}, -- explicitly set to an empty table (Kickstart populates installs via mason-tool-installer)
-        automatic_installation = false,
-        handlers = {
-          function(server_name)
-            local server = servers[server_name] or {}
-            -- This handles overriding only values explicitly passed
-            -- by the server configuration above. Useful when disabling
-            -- certain features of an LSP (for example, turning off formatting for ts_ls)
-            server.capabilities = vim.tbl_deep_extend('force', {}, capabilities, server.capabilities or {})
-            require('lspconfig')[server_name].setup(server)
-          end,
-        },
+        ensure_installed = {}, -- Installed by mason-tool-installer above.
+        automatic_enable = true,
       }
     end,
   },
 {
     'MeanderingProgrammer/render-markdown.nvim',
     opts = {},
-    dependencies = { 'nvim-treesitter/nvim-treesitter', 'nvim-tree/nvim-web-devicons' }, 
+    dependencies = { 'nvim-treesitter/nvim-treesitter', 'nvim-tree/nvim-web-devicons' },
 },
   { -- Autoformat
     'stevearc/conform.nvim',
@@ -1176,10 +1183,97 @@ clangd = {
   -- snacks snacks
 {
   "folke/snacks.nvim",
+  keys = {
+    -- 커서 위치의 mermaid/이미지를 종횡비에 딱 맞는 플로트 창에 크게 띄움 (다시 누르면 닫힘)
+    {
+      '<leader>mi',
+      function()
+        if vim.g.diagram_win and vim.api.nvim_win_is_valid(vim.g.diagram_win) then
+          vim.api.nvim_win_close(vim.g.diagram_win, true)
+          vim.g.diagram_win = nil
+          return
+        end
+        Snacks.image.doc.at_cursor(function(src)
+          if not src then
+            vim.notify('커서 위치에 mermaid 블록/이미지가 없습니다', vim.log.levels.WARN)
+            return
+          end
+          local png = src
+          if src:match('%.mmd$') then
+            png = vim.fn.tempname() .. '.png'
+            local args = vim.deepcopy(Snacks.image.config.convert.mermaid())
+            for i, a in ipairs(args) do
+              args[i] = a:gsub('{src}', src):gsub('{file}', png)
+            end
+            table.insert(args, 1, 'mmdc')
+            local out = vim.fn.system(args)
+            if vim.v.shell_error ~= 0 then
+              vim.notify('mermaid 렌더링 실패: ' .. out:sub(1, 300), vim.log.levels.ERROR)
+              return
+            end
+          end
+          -- PNG 실제 크기로 창 크기 계산 (종횡비 유지, 화면 안에 맞춤)
+          local ok, dim = pcall(Snacks.image.util.dim, png)
+          local term = Snacks.image.terminal.size()
+          local max_c = math.min(120, vim.o.columns - 6)
+          local max_r = math.min(60, vim.o.lines - 6)
+          local cols, rows = max_c, max_r
+          if ok and dim.width > 0 and dim.height > 0 then
+            local sc = math.min(max_c * term.cell_width / dim.width, max_r * term.cell_height / dim.height)
+            cols = math.max(8, math.floor(dim.width * sc / term.cell_width + 0.5))
+            rows = math.max(4, math.floor(dim.height * sc / term.cell_height + 0.5))
+          end
+          local win = Snacks.win {
+            relative = 'editor',
+            width = cols,
+            height = rows,
+            border = 'rounded',
+            title = ' diagram ',
+            title_pos = 'center',
+            backdrop = false,
+            enter = false,
+            show = false,
+          }
+          win:open_buf()
+          win:show()
+          Snacks.image.placement.new(win.buf, png, {
+            inline = false,
+            width = cols,
+            height = rows,
+            min_width = cols,
+            min_height = rows,
+            max_width = cols,
+            max_height = rows,
+          })
+          vim.g.diagram_win = win.win
+        end)
+      end,
+      desc = 'Diagram float (aspect-fit)',
+    },
+  },
   opts = {
     bigfile = { enabled = true },   -- 이것만 켜도 큰 파일 문제 해결
     notifier = { enabled = true },
     lazygit = { enabled = true },
+    image = { -- md 안의 이미지/mermaid 다이어그램 인라인 렌더링 (mmdc 필요)
+      enabled = true,
+      doc = {
+        max_width = 120, -- 기본 80. 긴 다이어그램이 눌리거나 잘려서 올림
+        max_height = 60, -- 기본 40
+      },
+      convert = {
+        mermaid = function()
+          local theme = vim.o.background == "light" and "neutral" or "dark"
+          -- 기본 {scale}(셀폭/8 ≈ 1배)로는 표시 크기와 맞먹는 저해상도라 흐릿함 → 3배로 렌더링해 축소 표시
+          local scale = 3 * (Snacks.image.terminal.size().scale or 1)
+          return {
+            '-p', vim.fn.stdpath('config') .. '/mmdc-puppeteer.json', -- Ubuntu 24.04+ AppArmor 샌드박스 이슈 우회
+            '-i', '{src}', '-o', '{file}',
+            '-b', 'transparent', '-t', theme, '-s', string.format('%.2f', scale),
+          }
+        end,
+      },
+    },
   }
 },
 {
@@ -1326,7 +1420,7 @@ clangd = {
         backend = "kitty", -- WezTerm, Kitty 등에서 작동
         integrations = {
           markdown = {
-            enabled = true,
+            enabled = false, -- snacks.image가 마크다운 이미지+mermaid를 담당 (중복 렌더링 방지)
             clear_in_insert_mode = false,
             download_remote_images = true,
             only_render_image_at_cursor = false,
@@ -1392,7 +1486,7 @@ clangd = {
   --    This is the easiest way to modularize your config.
   --
   --  Uncomment the following line and add your plugins to `lua/custom/plugins/*.lua` to get going.
-  -- { import = 'custom.plugins' },
+  { import = 'custom.plugins' },
   --
   -- For additional information with loading, sourcing and examples see `:help lazy.nvim-🔌-plugin-spec`
   -- Or use telescope!
